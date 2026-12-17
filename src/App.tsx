@@ -27,7 +27,10 @@ const freeFlowIdleHelpMs = 10000;
 const npcSpeechSafetyMs = 5200;
 const postNpcAudioTailMs = 120;
 const postNpcInterruptDelayMs = 80;
-const drinkArrivalReceiptDelayMs = 4600;
+
+function drinkArrivalReceiptDelayMs() {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 600 : 2250;
+}
 
 type PendingOrderPrompt = "none" | "drink" | "size" | "sweetness" | "ice" | "confirm";
 type CashierPrompt = {
@@ -533,7 +536,7 @@ export default function App() {
       if (completionTokenRef.current !== completionToken || phaseRef.current !== "serving") return;
       setReceipt(nextReceipt);
       setPhase("receipt");
-    }, drinkArrivalReceiptDelayMs);
+    }, drinkArrivalReceiptDelayMs());
   }, [focusedScenario, mode, playSuccessCue, setPhase, speakNpc]);
 
   const failRound = useCallback(
@@ -859,12 +862,9 @@ export default function App() {
   }, []);
 
   const nextRound = useCallback(() => {
-    setRoundIndex((index) => {
-      const next = index + 1;
-      window.setTimeout(() => void startArcade(next), 0);
-      return next;
-    });
-  }, [startArcade]);
+    setRoundIndex(roundIndex + 1);
+    void startArcade(roundIndex + 1);
+  }, [roundIndex, startArcade]);
 
   const shareReceipt = useCallback(async () => {
     if (!receipt) return;
@@ -1030,7 +1030,7 @@ export default function App() {
           window.setTimeout(() => {
             if (completionTokenRef.current !== completionToken || phaseRef.current !== "serving") return;
             setPhase("kiosk");
-          }, drinkArrivalReceiptDelayMs);
+          }, drinkArrivalReceiptDelayMs());
           return;
         }
         case "newOrder":
@@ -1108,7 +1108,7 @@ export default function App() {
         onSceneLoadProgress={handleSceneLoadProgress}
       />
 
-      {introComplete && !showLoadingGate && (
+      {introComplete && !showLoadingGate && !kioskOpen && phase !== "receipt" && phase !== "serving" && (
         <div
           className={`reticle ${focusTarget !== "none" ? "reticle--active" : ""} ${playerTurn ? "reticle--ready" : ""} ${listening ? "reticle--listening" : ""}`}
         />
@@ -1306,6 +1306,9 @@ export default function App() {
 
       {phase === "receipt" && receipt && (
         <section className={`end-actions ${focusTarget === "receipt" ? "end-actions--quiet" : ""}`} aria-label={focusedScenario.copy.lines.receiptActionsLabel}>
+          <span className="sr-only" role="status">
+            {receipt.score} {focusedScenario.scene.receipt.scoreUnit} · {receipt.lines.join(" · ")}
+          </span>
           <div className="button-row">
             <button onClick={() => void shareReceipt()}>Share Score</button>
             <button onClick={nextRound}>Next Order</button>
