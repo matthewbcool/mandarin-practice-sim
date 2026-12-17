@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
+import { createDrinkPreview } from "./drink";
 import { SparkRenderer, SplatMesh, type SparkRendererOptions } from "@sparkjsdev/spark";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { VRButton } from "three/examples/jsm/webxr/VRButton.js";
@@ -272,8 +273,10 @@ export default function BobaScene(props: BobaSceneProps) {
     scene.add(splat);
 
     const focusObjects: THREE.Object3D[] = [];
+    const pressureBubbles: THREE.Sprite[] = [];
     const animatedCharacters: THREE.Object3D[] = [];
     let cashierRoot: THREE.Object3D | undefined;
+    let lastPose: CashierPoseTuning | undefined;
     let cashierDefaultRotationY = 0;
     let cashierBlink: CashierBlinkController | undefined;
     let lastFocusTarget: FocusTarget = "none";
@@ -282,18 +285,17 @@ export default function BobaScene(props: BobaSceneProps) {
     menuGroup.position.set(0.13, 1.915, -2.08);
     if (!debug.bare) scene.add(menuGroup);
 
-    const drink = createDrinkPreview();
+    const preview = createDrinkPreview();
+    const drink = preview.group;
     drink.position.set(0.58, 0.86, -0.88);
     drink.visible = false;
     scene.add(drink);
 
     const receiptDisplay = createReceiptDisplay(initialScenario);
     scene.add(receiptDisplay.group);
-    focusObjects.push(receiptDisplay.hitArea);
 
     const kiosk = createKioskTablet(initialScenario);
     scene.add(kiosk.group);
-    focusObjects.push(kiosk.screenMesh, kiosk.hitArea);
 
     const confetti = createConfettiBurst();
     scene.add(confetti.group);
@@ -400,7 +402,8 @@ export default function BobaScene(props: BobaSceneProps) {
               else softenMaterial(material);
             }
           });
-          poseCashierAvatar(cashierRoot, propsRef.current.cashierPose);
+          lastPose = propsRef.current.cashierPose;
+          poseCashierAvatar(cashierRoot, lastPose);
           cashierBlink = createCashierBlinkController(cashierRoot);
           scene.add(cashierRoot);
           animatedCharacters.push(cashierRoot);
@@ -447,6 +450,7 @@ export default function BobaScene(props: BobaSceneProps) {
           const bubble = createTextSprite(index === 0 ? "快一點啦..." : index === 1 ? "還沒好嗎？" : "嗯...");
           bubble.position.set(x, 1.95, z - 0.18);
           bubble.scale.setScalar(0.48);
+          pressureBubbles.push(bubble);
           scene.add(bubble);
         });
       },
@@ -485,7 +489,7 @@ export default function BobaScene(props: BobaSceneProps) {
         bubble.position.set(x, 1.95, z - 0.18);
         bubble.scale.setScalar(0.48);
         bubble.visible = false;
-        bubble.userData.pressureBubble = true;
+        pressureBubbles.push(bubble);
         scene.add(bubble);
       });
     }
@@ -513,21 +517,25 @@ export default function BobaScene(props: BobaSceneProps) {
     const center = new THREE.Vector2(0, 0);
     const clock = new THREE.Clock();
     let lastNpcText = "";
-    let lastOrderText = "";
+    let lastPanelOrder: Order | undefined;
     let lastOrderTitle = "";
     let lastPressureText = "";
     let lastSpeechText = "";
     let lastSpeechTitle = "";
     let lastReceiptId = "";
-    let lastDrinkVisualKey = "";
+    let lastDrinkOrder: Order | undefined;
+    let servingStartedAt = 0;
+    let receiptStartedAt = 0;
+    let lastGazeAt = -Infinity;
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     let wasCelebrating = false;
     let receiptFocused = false;
     let receiptGazeStartedAt = -1;
     let receiptFocusAmount = 0;
     const counterDrinkPosition = new THREE.Vector3(0.58, 0.86, -0.88);
-    const celebrationDrinkPosition = new THREE.Vector3(0, 1.16, -0.94);
-    const receiptDrinkPosition = new THREE.Vector3(0.05, 1.04, -0.9);
-    const receiptSidePosition = new THREE.Vector3(0.46, 1.18, -0.78);
+    const celebrationDrinkPosition = new THREE.Vector3(0, 1.31, -0.94);
+    const receiptDrinkPosition = new THREE.Vector3();
+    const receiptSidePosition = new THREE.Vector3(0.3, 1.39, -0.86);
     const receiptFocusedPosition = new THREE.Vector3();
     const receiptForward = new THREE.Vector3();
     const receiptSideQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, -0.16, 0.018));
@@ -541,7 +549,8 @@ export default function BobaScene(props: BobaSceneProps) {
     const loadingPanelForward = new THREE.Vector3();
     const loadingPanelPosition = new THREE.Vector3();
     let wasKioskOpen = false;
-    let lastKioskRenderKey = "";
+    let lastKioskView: KioskViewModel | undefined;
+    let lastKioskOpen = false;
     let lastLoadingPanelKey = "";
     let firstSceneFrameSettled = false;
 
@@ -570,6 +579,14 @@ export default function BobaScene(props: BobaSceneProps) {
     const pointer = new THREE.Vector2();
     let pointerDownX = 0;
     let pointerDownY = 0;
+    const pickFocus = () => {
+      if (receiptDisplay.group.visible) return raycaster.intersectObject(receiptDisplay.hitArea, false)[0];
+      if (kiosk.group.visible) {
+        const hit = raycaster.intersectObject(kiosk.hitArea, false)[0];
+        if (hit || propsRef.current.kioskOpen) return hit;
+      }
+      return raycaster.intersectObjects(focusObjects, true)[0];
+    };
     const handleSelectionFromRaycaster = () => {
       const state = propsRef.current;
       if (state.loadingActive) {
@@ -577,21 +594,18 @@ export default function BobaScene(props: BobaSceneProps) {
         return;
       }
       const receiptVisible = state.phase === "receipt" && Boolean(state.receipt);
-      const hits = raycaster.intersectObjects(focusObjects, true);
-      const hit = hits.find((item) => {
-        const focus = item.object.userData.focusTarget as FocusTarget | undefined;
-        return focus !== "receipt" || receiptVisible;
-      });
+      const hit = pickFocus();
       const focus = (hit?.object.userData.focusTarget as FocusTarget | undefined) ?? "none";
 
       if (state.experience === "kiosk") {
+        if (state.phase === "serving") return;
         if (focus === "kiosk" && hit) {
           if (!state.kioskOpen) {
             state.onKioskAction?.({ type: "open" });
             return;
           }
           if (hit.object.userData.kioskScreen) {
-            const action = kioskActionFromHit(kiosk, hit);
+            const action = kioskButtonFromHit(kiosk, hit)?.action;
             if (action) state.onKioskAction?.(action);
           }
           return;
@@ -602,7 +616,7 @@ export default function BobaScene(props: BobaSceneProps) {
         }
       }
 
-      if (receiptVisible && (focus === "receipt" || lastFocusTarget === "receipt")) {
+      if (receiptVisible && focus === "receipt") {
         if (!receiptFocused) {
           receiptFocused = true;
           return;
@@ -611,16 +625,35 @@ export default function BobaScene(props: BobaSceneProps) {
       }
     };
 
+    const setPointerRay = (event: PointerEvent) => {
+      const bounds = renderer.domElement.getBoundingClientRect();
+      pointer.set(((event.clientX - bounds.left) / bounds.width) * 2 - 1, 1 - ((event.clientY - bounds.top) / bounds.height) * 2);
+      raycaster.setFromCamera(pointer, camera);
+    };
+    const clearHover = () => {
+      renderer.domElement.style.cursor = "";
+      kiosk.highlight(undefined);
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse" || event.buttons || propsRef.current.loadingActive) return;
+      if (!kiosk.group.visible && !receiptDisplay.group.visible) return;
+      setPointerRay(event);
+      const tabletHit = kiosk.group.visible && raycaster.intersectObject(kiosk.hitArea, false)[0];
+      const receiptHit = receiptDisplay.group.visible && raycaster.intersectObject(receiptDisplay.hitArea, false)[0];
+      const button = tabletHit && propsRef.current.kioskOpen ? kioskButtonFromHit(kiosk, tabletHit) : undefined;
+      kiosk.highlight(button);
+      const interactive = receiptHit || button || (tabletHit && !propsRef.current.kioskOpen);
+      renderer.domElement.style.cursor = interactive ? "pointer" : propsRef.current.kioskOpen ? "default" : "";
+    };
     const onPointerDown = (event: PointerEvent) => {
+      clearHover();
       pointerDownX = event.clientX;
       pointerDownY = event.clientY;
     };
     const onPointerUp = (event: PointerEvent) => {
       const distance = Math.hypot(event.clientX - pointerDownX, event.clientY - pointerDownY);
-      if (distance > 10) return;
-      const bounds = renderer.domElement.getBoundingClientRect();
-      pointer.set(((event.clientX - bounds.left) / bounds.width) * 2 - 1, -(((event.clientY - bounds.top) / bounds.height) * 2 - 1));
-      raycaster.setFromCamera(pointer, camera);
+      if (distance > 10 || !event.isPrimary || event.button !== 0) return;
+      setPointerRay(event);
       handleSelectionFromRaycaster();
     };
     const selectFromController = (controller: THREE.Object3D) => {
@@ -639,11 +672,15 @@ export default function BobaScene(props: BobaSceneProps) {
       controller.addEventListener("selectend", handler);
       scene.add(controller);
     });
+    renderer.domElement.addEventListener("pointermove", onPointerMove);
+    renderer.domElement.addEventListener("pointerleave", clearHover);
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
     renderer.domElement.addEventListener("pointerup", onPointerUp);
 
     renderer.setAnimationLoop(() => {
-      const elapsed = clock.getElapsedTime();
+      const delta = clock.getDelta();
+      const elapsed = clock.elapsedTime;
+      const reducedMotion = motion.matches;
       const state = propsRef.current;
       const kioskMode = state.experience === "kiosk";
       const receiptVisible = state.phase === "receipt" && Boolean(state.receipt);
@@ -651,12 +688,21 @@ export default function BobaScene(props: BobaSceneProps) {
       const kioskReceiptVisible = Boolean(kioskReceiptOrder);
       const presentingXr = renderer.xr.isPresenting;
       const loadingActive = state.loadingActive;
+      const narrow = !presentingXr && camera.aspect < 1;
       receiptDisplay.hitArea.visible = receiptVisible && !loadingActive;
-      kiosk.group.visible = kioskMode;
-      kiosk.hitArea.visible = kioskMode && !loadingActive;
-      const kioskRenderKey = buildKioskRenderKey(state.kioskOpen, state.kioskView, state.scenario);
-      if (kioskMode && kioskRenderKey !== lastKioskRenderKey) {
-        lastKioskRenderKey = kioskRenderKey;
+      kiosk.group.visible = kioskMode && state.phase !== "serving";
+      // Fit the tablet on narrow phones as well as desktop. Keep its physical size in XR.
+      kiosk.group.scale.setScalar(presentingXr ? 0.72 : Math.min(0.72, camera.aspect * 0.63));
+      kiosk.hitArea.visible = kiosk.group.visible && !loadingActive;
+      const tabletX = narrow ? 0 : 0.12;
+      kiosk.group.position.x = tabletX;
+      kiosk.group.position.y = narrow && kioskReceiptVisible && !state.kioskOpen ? 1.64 : 1.42;
+      kioskCameraTarget.x = tabletX;
+      kioskCameraPosition.x = narrow ? 0 : 0.08;
+      if (kioskMode && (state.kioskView !== lastKioskView || state.kioskOpen !== lastKioskOpen)) {
+        clearHover();
+        lastKioskView = state.kioskView;
+        lastKioskOpen = state.kioskOpen;
         kiosk.update(state.kioskView, state.kioskOpen, state.scenario);
       }
 
@@ -681,8 +727,8 @@ export default function BobaScene(props: BobaSceneProps) {
         wasKioskOpen = false;
       } else if (kioskMode && state.kioskOpen) {
         lookControls.setEnabled(false);
-        camera.position.lerp(kioskCameraPosition, 0.16);
-        camera.fov = THREE.MathUtils.lerp(camera.fov, 52, 0.12);
+        camera.position.lerp(kioskCameraPosition, reducedMotion ? 1 : 1 - Math.exp(-11 * delta));
+        camera.fov = reducedMotion ? 52 : THREE.MathUtils.damp(camera.fov, 52, 8, delta);
         camera.updateProjectionMatrix();
         camera.lookAt(kioskCameraTarget);
         wasKioskOpen = true;
@@ -692,36 +738,43 @@ export default function BobaScene(props: BobaSceneProps) {
           wasKioskOpen = false;
         }
         lookControls.setEnabled(true);
-        if (kioskMode) camera.position.lerp(homeCameraPosition, 0.08);
-        camera.fov = THREE.MathUtils.lerp(camera.fov, debug.fov, 0.12);
-        camera.updateProjectionMatrix();
-        lookControls.update();
+        if (kioskMode) camera.position.lerp(homeCameraPosition, reducedMotion ? 1 : 1 - Math.exp(-8 * delta));
+        if (Math.abs(camera.fov - debug.fov) > 0.001) {
+          camera.fov = reducedMotion ? debug.fov : THREE.MathUtils.damp(camera.fov, debug.fov, 8, delta);
+          camera.updateProjectionMatrix();
+        }
+        lookControls.update(delta);
       }
 
-      raycaster.setFromCamera(center, camera);
-      const intersects = raycaster.intersectObjects(focusObjects, true);
-      const focusHit = intersects.find((hit) => {
-        const focus = hit.object.userData.focusTarget as FocusTarget | undefined;
-        if (focus === "kiosk" && !kioskMode) return false;
-        return focus !== "receipt" || receiptVisible;
-      });
-      const target = loadingActive ? "none" : (focusHit?.object.userData.focusTarget as FocusTarget | undefined) ?? "none";
-      if (target !== lastFocusTarget) {
-        lastFocusTarget = target;
-        propsRef.current.onFocusTargetChange(target);
+      // Gaze tolerates a short sampling interval. Clicks and controller selections always raycast immediately.
+      if (elapsed - lastGazeAt >= 1 / 24) {
+        lastGazeAt = elapsed;
+        camera.updateMatrixWorld();
+        raycaster.setFromCamera(center, camera);
+        const hit = loadingActive ? undefined : pickFocus();
+        const focus = (hit?.object.userData.focusTarget as FocusTarget | undefined) ?? "none";
+        if (focus !== lastFocusTarget) {
+          lastFocusTarget = focus;
+          state.onFocusTargetChange(focus);
+        }
       }
+      const target = lastFocusTarget;
 
       const receiptId = receiptVisible ? state.receipt?.id ?? "" : "";
       if (receiptId !== lastReceiptId) {
+        clearHover();
         lastReceiptId = receiptId;
-        receiptFocused = false;
+        receiptStartedAt = elapsed;
+        receiptFocused = receiptVisible && narrow;
         receiptGazeStartedAt = -1;
-        receiptFocusAmount = 0;
-        if (state.receipt) receiptDisplay.update(state.receipt, state.scenario);
+        receiptFocusAmount = Number(receiptFocused);
+        if (receiptVisible && state.receipt) receiptDisplay.update(state.receipt, state.scenario);
       }
       if (!receiptVisible) {
         receiptFocused = false;
         receiptGazeStartedAt = -1;
+      } else if (narrow) {
+        receiptFocused = true;
       } else if (!receiptFocused && target === "receipt") {
         if (receiptGazeStartedAt < 0) receiptGazeStartedAt = elapsed;
         if (elapsed - receiptGazeStartedAt >= RECEIPT_GAZE_FOCUS_SECONDS) {
@@ -730,7 +783,7 @@ export default function BobaScene(props: BobaSceneProps) {
       } else if (target !== "receipt") {
         receiptGazeStartedAt = -1;
       }
-      receiptFocusAmount = THREE.MathUtils.lerp(receiptFocusAmount, receiptFocused ? 1 : 0, 0.08);
+      receiptFocusAmount = reducedMotion ? Number(receiptFocused) : THREE.MathUtils.damp(receiptFocusAmount, Number(receiptFocused), 8, delta);
 
       if (cashierRoot) {
         const speakingBob = state.npcSpeaking ? Math.sin(elapsed * 18) * 0.012 : Math.sin(elapsed * 2.3) * 0.006;
@@ -744,7 +797,10 @@ export default function BobaScene(props: BobaSceneProps) {
           cashierRoot.rotation.y = cashierDefaultRotationY;
           cashierRoot.rotation.z = Math.sin(elapsed * 1.4) * 0.012;
         }
-        poseCashierAvatar(cashierRoot, state.cashierPose);
+        if (lastPose !== state.cashierPose) {
+          lastPose = state.cashierPose;
+          poseCashierAvatar(cashierRoot, lastPose);
+        }
         cashierBlink?.update(elapsed);
       }
 
@@ -757,57 +813,74 @@ export default function BobaScene(props: BobaSceneProps) {
       exclamation.visible = !loadingActive && state.experience === "cashier" && target === "cashier" && state.listening;
       exclamation.scale.setScalar(0.34 + Math.sin(elapsed * 7) * 0.03);
       const celebrating = state.phase === "serving";
-      if (celebrating && !wasCelebrating) confetti.start(elapsed);
-      wasCelebrating = celebrating;
-      confetti.update(elapsed);
-
-      const drinkVisible = !loadingActive && (celebrating || receiptVisible || kioskReceiptVisible);
-      const drinkOrder = state.receipt?.recognized ?? kioskReceiptOrder ?? state.currentOrder;
-      const drinkVisualKey = buildDrinkVisualKey(drinkOrder);
-      if (drinkVisualKey !== lastDrinkVisualKey) {
-        lastDrinkVisualKey = drinkVisualKey;
-        updateDrinkPreview(drink, drinkOrder);
+      if (celebrating && !wasCelebrating) {
+        servingStartedAt = elapsed;
+        if (!reducedMotion) confetti.start(elapsed);
       }
-      const drinkOpacity = receiptVisible ? 1 - receiptFocusAmount : 1;
-      drink.visible = drinkVisible && drinkOpacity > 0.03;
-      const targetDrinkPosition = celebrating ? celebrationDrinkPosition : receiptVisible || kioskReceiptVisible ? receiptDrinkPosition : counterDrinkPosition;
-      drink.position.lerp(targetDrinkPosition, 0.22);
-      const receiptDrinkScale = THREE.MathUtils.lerp(1.08, 0.72, receiptFocusAmount);
-      drink.scale.setScalar(celebrating ? 1.18 + Math.sin(elapsed * 5.5) * 0.022 : receiptVisible || kioskReceiptVisible ? receiptDrinkScale : 1);
-      drink.rotation.y = celebrating ? elapsed * 1.6 : receiptVisible || kioskReceiptVisible ? Math.sin(elapsed * 1.2) * 0.08 : Math.sin(elapsed * 1.2) * 0.16;
-      drink.rotation.z = celebrating ? Math.sin(elapsed * 4.2) * 0.035 : 0;
-      setObjectOpacity(drink, drinkOpacity);
+      wasCelebrating = celebrating;
+      confetti.update(elapsed, reducedMotion || !celebrating);
+
+      const showDrink = celebrating || receiptVisible || (kioskReceiptVisible && !state.kioskOpen);
+      drink.visible = !loadingActive && showDrink && receiptFocusAmount < 0.99;
+      if (drink.visible) {
+        const order = kioskReceiptOrder ?? state.receipt?.recognized ?? state.currentOrder;
+        if (order !== lastDrinkOrder) {
+          lastDrinkOrder = order;
+          preview.update(order);
+        }
+        const age = elapsed - servingStartedAt;
+        if (celebrating) {
+          const t = reducedMotion ? 1 : THREE.MathUtils.smoothstep(age, 0, 0.78);
+          drink.position.lerpVectors(counterDrinkPosition, celebrationDrinkPosition, t);
+          drink.position.y += Math.sin(t * Math.PI) * 0.13;
+          drink.rotation.set(0, (1 - t) * -0.65, Math.sin(t * Math.PI) * -0.09);
+          drink.scale.setScalar(0.74 + t * 0.46);
+          preview.setOpacity(t);
+        } else {
+          // Leave the tablet usable when the kiosk receipt is available.
+          receiptDrinkPosition.set(kioskMode ? -0.42 : -0.22, 1.29, -0.93);
+          if (narrow && kioskMode) receiptDrinkPosition.set(0, 1.19, -1.02);
+          const settle = reducedMotion ? 1 : 1 - Math.exp(-8 * delta);
+          drink.position.lerp(receiptDrinkPosition, settle);
+          drink.scale.setScalar(THREE.MathUtils.lerp(drink.scale.x, narrow ? 0.65 : 1, settle));
+          drink.rotation.set(0, reducedMotion ? 0 : Math.sin(age * 1.6) * 0.08, 0);
+          preview.setOpacity(1 - receiptFocusAmount);
+        }
+      }
 
       receiptDisplay.group.visible = receiptVisible && !loadingActive;
-      if (receiptVisible) {
+      if (receiptDisplay.group.visible) {
+        const age = elapsed - receiptStartedAt;
+        const entry = reducedMotion ? 1 : THREE.MathUtils.smootherstep(age, 0, 0.45);
+        const focusAmount = narrow ? 1 : receiptFocusAmount;
         camera.getWorldDirection(receiptForward);
         receiptFocusedPosition.copy(camera.position).addScaledVector(receiptForward, 0.82);
-        receiptDisplay.group.position.lerpVectors(receiptSidePosition, receiptFocusedPosition, receiptFocusAmount);
-        const gazeProgress =
-          !receiptFocused && target === "receipt" && receiptGazeStartedAt >= 0
-            ? THREE.MathUtils.clamp((elapsed - receiptGazeStartedAt) / RECEIPT_GAZE_FOCUS_SECONDS, 0, 1)
-            : 0;
-        const receiptScale = THREE.MathUtils.lerp(0.76, 1.14, receiptFocusAmount) + gazeProgress * 0.025;
-        receiptDisplay.group.scale.setScalar(receiptScale);
-        receiptDisplay.group.quaternion.slerpQuaternions(receiptSideQuaternion, camera.quaternion, receiptFocusAmount);
-        receiptDisplay.setOpacity(THREE.MathUtils.lerp(0.92, 1, Math.max(receiptFocusAmount, gazeProgress)));
+        receiptDisplay.group.position.lerpVectors(receiptSidePosition, receiptFocusedPosition, focusAmount);
+        receiptDisplay.group.position.y -= (1 - entry) * 0.19;
+        const gazeProgress = !receiptFocused && target === "receipt" && receiptGazeStartedAt >= 0
+          ? THREE.MathUtils.clamp((elapsed - receiptGazeStartedAt) / RECEIPT_GAZE_FOCUS_SECONDS, 0, 1) : 0;
+        const focusScale = narrow ? Math.min(1.1, camera.aspect * 1.84) : 1.12;
+        const scale = THREE.MathUtils.lerp(0.94, focusScale, focusAmount);
+        receiptDisplay.group.scale.setScalar(scale * (0.88 + entry * 0.12) + gazeProgress * 0.025);
+        receiptDisplay.group.quaternion.slerpQuaternions(receiptSideQuaternion, camera.quaternion, focusAmount);
+        receiptDisplay.setOpacity(entry);
+        receiptDisplay.animateScore(reducedMotion ? 1 : THREE.MathUtils.clamp((age - 0.22) / 1.05, 0, 1));
       }
 
       const showCashierPanels = !loadingActive && state.experience === "cashier" && ["ordering", "confirming", "paying", "serving"].includes(state.phase);
-      const showKioskSubtitle = !loadingActive && state.experience === "kiosk" && state.phase === "kiosk";
+      const showKioskSubtitle = !loadingActive && kioskMode && state.phase === "kiosk" && (!narrow || !kioskReceiptVisible) && (presentingXr || !state.kioskOpen);
       npcBubble.sprite.visible = showCashierPanels && Boolean(state.npcLine);
       if (npcBubble.sprite.visible && state.npcLine !== lastNpcText) {
         lastNpcText = state.npcLine;
         npcBubble.update(state.npcLine);
       }
 
-      const orderText = state.scenario.task.describeOrder(state.currentOrder);
       const orderTitle = state.phase === "confirming" ? "確認中" : "目前聽到";
       orderPanel.sprite.visible = showCashierPanels && state.phase !== "serving" && state.scenario.task.hasOrderContent(state.currentOrder);
-      if (orderPanel.sprite.visible && (orderText !== lastOrderText || orderTitle !== lastOrderTitle)) {
-        lastOrderText = orderText;
+      if (orderPanel.sprite.visible && (state.currentOrder !== lastPanelOrder || orderTitle !== lastOrderTitle)) {
+        lastPanelOrder = state.currentOrder;
         lastOrderTitle = orderTitle;
-        orderPanel.update(orderText, orderTitle);
+        orderPanel.update(state.scenario.task.describeOrder(state.currentOrder), orderTitle);
       }
 
       const pressureText = `耐心 ${Math.max(0, 100 - state.pressure)}%`;
@@ -826,11 +899,9 @@ export default function BobaScene(props: BobaSceneProps) {
         speechPanel.update(speechText, speechTitle);
       }
 
-      scene.traverse((object) => {
-        if (object.userData.pressureBubble) {
-          object.visible = state.phase === "confirming" || state.phase === "paying";
-        }
-      });
+      for (const bubble of pressureBubbles) {
+        bubble.visible = state.phase === "confirming" || state.phase === "paying";
+      }
 
       renderer.render(scene, camera);
       if (!firstSceneFrameSettled && loadStages.world >= 1 && loadStages.cashier >= 1 && loadStages.collider >= 1) {
@@ -855,6 +926,8 @@ export default function BobaScene(props: BobaSceneProps) {
       warmupTimers.forEach((timer) => window.clearInterval(timer));
       window.removeEventListener("resize", onResize);
       window.removeEventListener("keydown", onKeyDown);
+      renderer.domElement.removeEventListener("pointermove", onPointerMove);
+      renderer.domElement.removeEventListener("pointerleave", clearHover);
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
       controllerSelectHandlers.forEach(({ controller, handler }) => {
@@ -869,6 +942,7 @@ export default function BobaScene(props: BobaSceneProps) {
         scene.remove(controller);
       });
       lookControls.dispose();
+      preview.dispose();
       confetti.dispose();
       receiptDisplay.dispose();
       kiosk.dispose();
@@ -898,6 +972,7 @@ interface KioskTablet {
   canvas: HTMLCanvasElement;
   texture: THREE.CanvasTexture;
   buttons: KioskButton[];
+  highlight: (button?: KioskButton) => void;
   update: (view: KioskViewModel, open: boolean, scenario: ScenarioDefinition) => void;
   dispose: () => void;
 }
@@ -978,6 +1053,12 @@ function createKioskTablet(scenario: ScenarioDefinition): KioskTablet {
   hitArea.userData.kioskScreen = true;
   group.add(hitArea);
 
+  const hover = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({ color: 0x64884a, opacity: 0.24, transparent: true, depthWrite: false }),
+  );
+  hover.visible = false;
+  group.add(hover);
   const tablet: KioskTablet = {
     group,
     screenMesh,
@@ -985,6 +1066,17 @@ function createKioskTablet(scenario: ScenarioDefinition): KioskTablet {
     canvas,
     texture,
     buttons: [],
+    highlight(button) {
+      hover.visible = Boolean(button);
+      if (!button) return;
+      const { x, y, width, height } = button;
+      hover.scale.set(width / canvas.width * kioskScreenWidth, height / canvas.height * kioskScreenHeight, 1);
+      hover.position.set(
+        ((x + width / 2) / canvas.width - 0.5) * kioskScreenWidth,
+        (0.5 - (y + height / 2) / canvas.height) * kioskScreenHeight,
+        screenMesh.position.z + 0.002,
+      );
+    },
     update(view, open, activeScenario) {
       this.buttons = drawKioskScreen(canvas.getContext("2d")!, view, open, activeScenario);
       texture.needsUpdate = true;
@@ -1016,11 +1108,11 @@ function createKioskTablet(scenario: ScenarioDefinition): KioskTablet {
   return tablet;
 }
 
-function kioskActionFromHit(tablet: KioskTablet, hit: THREE.Intersection): KioskAction | undefined {
+function kioskButtonFromHit(tablet: KioskTablet, hit: THREE.Intersection): KioskButton | undefined {
   const localPoint = tablet.screenMesh.worldToLocal(hit.point.clone());
   const x = (localPoint.x / kioskScreenWidth + 0.5) * tablet.canvas.width;
   const y = (0.5 - localPoint.y / kioskScreenHeight) * tablet.canvas.height;
-  return tablet.buttons.find((button) => x >= button.x && x <= button.x + button.width && y >= button.y && y <= button.y + button.height)?.action;
+  return tablet.buttons.find((button) => x >= button.x && x <= button.x + button.width && y >= button.y && y <= button.y + button.height);
 }
 
 function createControllerRay() {
@@ -1076,11 +1168,11 @@ function drawClosedKiosk(ctx: CanvasRenderingContext2D, view: KioskViewModel, bu
   ctx.textBaseline = "middle";
   ctx.fillStyle = "#302d18";
   ctx.font = "900 72px system-ui, sans-serif";
-  ctx.fillText(copy("tapToOrder", view.language, scenario), 512, 300);
+  ctx.fillText(copy(view.receipt ? "title" : "tapToOrder", view.language, scenario), 512, 300);
   ctx.fillStyle = "rgba(48, 45, 24, 0.64)";
   ctx.font = "800 34px system-ui, sans-serif";
-  ctx.fillText(copy("publicMode", view.language, scenario), 512, 368);
-  addKioskButton(ctx, buttons, 342, 464, 340, 96, copy("start", view.language, scenario), { type: "open" }, { tone: "primary" });
+  ctx.fillText(view.receipt ? `${copy("total", view.language, scenario)} ${view.receipt.total} ${scenario.kiosk.currency}` : copy("publicMode", view.language, scenario), 512, 368);
+  addKioskButton(ctx, buttons, 342, 464, 340, 96, copy(view.receipt ? "receipt" : "start", view.language, scenario), { type: "open" }, { tone: "primary" });
 }
 
 function drawKioskHeader(ctx: CanvasRenderingContext2D, view: KioskViewModel, buttons: KioskButton[], scenario: ScenarioDefinition) {
@@ -1292,26 +1384,6 @@ function drawSectionTitle(ctx: CanvasRenderingContext2D, text: string, x: number
   ctx.fillText(text, x, y);
 }
 
-function buildKioskRenderKey(open: boolean, view: KioskViewModel, scenario: ScenarioDefinition) {
-  const selected = view.selected;
-  return JSON.stringify({
-    open,
-    screen: view.screen,
-    language: view.language,
-    drinkPage: view.drinkPage,
-    selected: [
-      selected.quantity,
-      selected.drink?.id,
-      selected.size?.id,
-      selected.sweetness?.id,
-      selected.ice?.id,
-      selected.toppings.map((item) => item.id).join(","),
-    ],
-    cart: view.cart.map((item) => `${item.id}:${scenario.task.orderTotal(item.order)}`).join("|"),
-    receipt: view.receipt?.id,
-  });
-}
-
 function copy(key: keyof ScenarioDefinition["kiosk"]["copy"], language: KioskLanguage, scenario: ScenarioDefinition) {
   return scenario.kiosk.copy[key]?.[language] ?? key;
 }
@@ -1443,10 +1515,10 @@ function createFirstPersonLookControls(camera: THREE.PerspectiveCamera, element:
   setFromTarget(initialTarget);
 
   return {
-    update() {
+    update(delta: number) {
       if (!enabled) return;
-      smoothYaw = THREE.MathUtils.lerp(smoothYaw, yaw, 0.28);
-      smoothPitch = THREE.MathUtils.lerp(smoothPitch, pitch, 0.28);
+      smoothYaw = THREE.MathUtils.damp(smoothYaw, yaw, 20, delta);
+      smoothPitch = THREE.MathUtils.damp(smoothPitch, pitch, 20, delta);
       applyRotation();
     },
     setEnabled(next: boolean) {
@@ -1904,405 +1976,57 @@ function seededNoise(index: number, salt: number): number {
   return raw - Math.floor(raw);
 }
 
-function createDrinkPreview(): THREE.Group {
-  const group = new THREE.Group();
-  const glassMaterial = new THREE.MeshPhysicalMaterial({
-    color: 0xffffff,
-    roughness: 0.04,
-    metalness: 0,
-    transparent: true,
-    opacity: 0.16,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-    transmission: 0.32,
-  });
-  glassMaterial.userData.baseOpacity = glassMaterial.opacity;
-  const teaWallMaterial = new THREE.MeshStandardMaterial({
-    color: 0xc98956,
-    roughness: 0.5,
-    transparent: true,
-    opacity: 0.58,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-  });
-  teaWallMaterial.userData.baseOpacity = teaWallMaterial.opacity;
-  const teaSurfaceMaterial = new THREE.MeshStandardMaterial({
-    color: 0xc98956,
-    roughness: 0.42,
-    transparent: true,
-    opacity: 0.34,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-  });
-  teaSurfaceMaterial.userData.baseOpacity = teaSurfaceMaterial.opacity;
-
-  const cup = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.136, 0.096, 0.405, 48, 1, true),
-    glassMaterial,
-  );
-  cup.position.y = -0.018;
-  cup.renderOrder = 74;
-
-  const teaWall = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.116, 0.084, 0.34, 48, 1, true),
-    teaWallMaterial,
-  );
-  teaWall.position.y = -0.04;
-  teaWall.renderOrder = 70;
-  const teaSurface = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.114, 0.114, 0.006, 48),
-    teaSurfaceMaterial,
-  );
-  teaSurface.position.y = 0.132;
-  teaSurface.renderOrder = 71;
-  const sleeve = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.126, 0.098, 0.075, 40, 1, true, -Math.PI * 0.64, Math.PI * 1.28),
-    new THREE.MeshStandardMaterial({ color: 0xf2dfaf, roughness: 0.7, transparent: true, opacity: 0.42, depthWrite: false, side: THREE.DoubleSide }),
-  );
-  sleeve.position.y = -0.065;
-  sleeve.renderOrder = 82;
-  const rim = new THREE.Mesh(
-    new THREE.TorusGeometry(0.136, 0.008, 8, 48),
-    new THREE.MeshStandardMaterial({ color: 0xfdf2dc, roughness: 0.22, transparent: true, opacity: 0.78, depthWrite: false }),
-  );
-  rim.position.y = 0.185;
-  rim.rotation.x = Math.PI / 2;
-  rim.renderOrder = 84;
-  const bottomRim = new THREE.Mesh(
-    new THREE.TorusGeometry(0.096, 0.006, 8, 48),
-    new THREE.MeshStandardMaterial({ color: 0xfdf2dc, roughness: 0.28, transparent: true, opacity: 0.52, depthWrite: false }),
-  );
-  bottomRim.position.y = -0.22;
-  bottomRim.rotation.x = Math.PI / 2;
-  bottomRim.renderOrder = 84;
-  const lid = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.145, 0.13, 0.034, 48, 1, true),
-    new THREE.MeshStandardMaterial({ color: 0xf6eadb, roughness: 0.25, transparent: true, opacity: 0.34, depthWrite: false, side: THREE.DoubleSide }),
-  );
-  lid.position.y = 0.222;
-  lid.renderOrder = 86;
-  const lidRim = new THREE.Mesh(
-    new THREE.TorusGeometry(0.141, 0.005, 8, 48),
-    new THREE.MeshStandardMaterial({ color: 0xfff6e6, roughness: 0.22, transparent: true, opacity: 0.64, depthWrite: false }),
-  );
-  lidRim.position.y = 0.241;
-  lidRim.rotation.x = Math.PI / 2;
-  lidRim.renderOrder = 87;
-  const straw = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.008, 0.008, 0.36, 10),
-    new THREE.MeshStandardMaterial({ color: 0xb8c98f, roughness: 0.38 }),
-  );
-  straw.position.set(0.055, 0.32, 0.012);
-  straw.rotation.z = -0.18;
-  straw.renderOrder = 88;
-
-  const ingredientGroups = {
-    pearl: createRoundIngredients(22, 0.0125, 0x130a06, 0.2),
-    boba: createRoundIngredients(24, 0.0145, 0x110805, 4.4),
-    miniPearl: createRoundIngredients(32, 0.0085, 0x17100b, 8.2),
-    coconutJelly: createCubeIngredients(11, [0.019, 0.012, 0.012], 0xf5f0db, 0.84, -0.038, 12.1),
-    pudding: createCubeIngredients(9, [0.023, 0.014, 0.014], 0xe9bd55, 0.9, -0.022, 15.6),
-    grassJelly: createCubeIngredients(10, [0.021, 0.014, 0.013], 0x1e1712, 0.9, -0.036, 19.4),
-    aiyu: createCubeIngredients(10, [0.022, 0.012, 0.013], 0xf0d271, 0.74, -0.018, 23.3),
-    agar: createRoundIngredients(18, 0.008, 0xe8e5c9, 27.8, 0.132),
-    taroBall: createRoundIngredients(10, 0.0125, 0x8b62b1, 31.5, 0.048),
-  };
-  const iceCubes = createIceCubes(12);
-  const milkFoam = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.108, 0.102, 0.026, 48),
-    new THREE.MeshStandardMaterial({ color: 0xffefd7, roughness: 0.46, transparent: true, opacity: 0.78, depthWrite: false }),
-  );
-  milkFoam.position.set(0, 0.145, 0.006);
-  milkFoam.renderOrder = 79;
-  milkFoam.visible = false;
-
-  group.add(cup, teaWall, teaSurface, sleeve, rim, bottomRim, lid, lidRim, straw, milkFoam);
-  Object.values(ingredientGroups).flat().forEach((mesh) => group.add(mesh));
-  iceCubes.forEach((mesh) => group.add(mesh));
-  group.scale.setScalar(1.1);
-  group.userData.teaMaterials = [teaWallMaterial, teaSurfaceMaterial];
-  group.userData.teaWall = teaWall;
-  group.userData.teaSurface = teaSurface;
-  group.userData.ingredientGroups = ingredientGroups;
-  group.userData.iceCubes = iceCubes;
-  group.userData.milkFoam = milkFoam;
-  group.traverse((object) => {
-    const mesh = object as THREE.Mesh<THREE.BufferGeometry, THREE.Material | THREE.Material[]>;
-    if (!mesh.isMesh) return;
-    mesh.renderOrder = mesh.renderOrder || 76;
-    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    materials.forEach((material) => {
-      if (material.transparent) material.depthWrite = false;
-      material.depthTest = true;
-    });
-  });
-  return group;
-}
-
-function updateDrinkPreview(group: THREE.Group, order: Order) {
-  const teaMaterials = group.userData.teaMaterials as THREE.MeshStandardMaterial[] | undefined;
-  teaMaterials?.forEach((material) => material.color.setHex(drinkColor(order)));
-  updateLiquidLevel(group, order);
-  const groups = group.userData.ingredientGroups as Record<string, THREE.Mesh[]> | undefined;
-  const iceCubes = group.userData.iceCubes as THREE.Mesh[] | undefined;
-  const milkFoam = group.userData.milkFoam as THREE.Mesh | undefined;
-  const ingredientState = drinkIngredientState(order);
-  Object.entries(groups ?? {}).forEach(([key, meshes]) => {
-    meshes.forEach((mesh) => {
-      mesh.visible = Boolean(ingredientState[key]);
-    });
-  });
-  const visibleIceCount = iceCubeCount(order);
-  iceCubes?.forEach((mesh, index) => {
-    mesh.visible = index < visibleIceCount;
-  });
-  if (milkFoam) milkFoam.visible = ingredientState.milkFoam;
-}
-
-function createRoundIngredients(count: number, radius: number, color: number, salt: number, verticalLift = 0): THREE.Mesh[] {
-  const geometry = new THREE.SphereGeometry(radius, 16, 12);
-  const material = new THREE.MeshStandardMaterial({
-    color,
-    roughness: 0.5,
-    metalness: 0,
-    transparent: true,
-    opacity: 0.96,
-    depthWrite: false,
-  });
-  material.userData.baseOpacity = material.opacity;
-  const columns = count > 22 ? 8 : 7;
-  return Array.from({ length: count }, (_, index) => {
-    const mesh = new THREE.Mesh(geometry, material);
-    const column = (index * 5 + Math.floor(seededNoise(index, salt + 8.8) * columns)) % columns;
-    const xJitter = (seededNoise(index, salt) - 0.5) * 0.016;
-    const yJitter = (seededNoise(index, salt + 1.7) - 0.5) * 0.022;
-    const zJitter = (seededNoise(index, salt + 3.9) - 0.5) * 0.014;
-    const yBias = Math.pow(seededNoise(index, salt + 2.6), 1.45);
-    const x = (column - (columns - 1) / 2) * 0.021 + xJitter;
-    const y = -0.184 + verticalLift + yBias * 0.124 + yJitter;
-    const z = 0.076 + zJitter;
-    mesh.position.set(x, y, z);
-    mesh.renderOrder = 80;
-    mesh.visible = false;
-    return mesh;
-  });
-}
-
-function createIceCubes(count: number): THREE.Mesh[] {
-  const geometry = new THREE.BoxGeometry(0.034, 0.018, 0.027);
-  const material = new THREE.MeshStandardMaterial({
-    color: 0xf4fbff,
-    roughness: 0.18,
-    metalness: 0,
-    transparent: true,
-    opacity: 0.68,
-    depthWrite: false,
-  });
-  material.userData.baseOpacity = material.opacity;
-  return Array.from({ length: count }, (_, index) => {
-    const mesh = new THREE.Mesh(geometry, material);
-    const row = Math.floor(index / 5);
-    const column = index % 5;
-    const x = (column - 2) * 0.035 + (seededNoise(index, 41.2) - 0.5) * 0.018;
-    const y = 0.13 + row * 0.021 + (seededNoise(index, 42.8) - 0.5) * 0.014;
-    const z = 0.055 + (seededNoise(index, 43.9) - 0.5) * 0.052;
-    mesh.position.set(x, y, z);
-    mesh.rotation.set(
-      (seededNoise(index, 44.4) - 0.5) * 0.7,
-      (seededNoise(index, 45.1) - 0.5) * 1,
-      (seededNoise(index, 46.7) - 0.5) * 0.8,
-    );
-    mesh.renderOrder = 81;
-    mesh.visible = false;
-    return mesh;
-  });
-}
-
-function createCubeIngredients(count: number, size: [number, number, number], color: number, opacity: number, centerY: number, salt: number): THREE.Mesh[] {
-  const geometry = new THREE.BoxGeometry(size[0], size[1], size[2]);
-  const material = new THREE.MeshStandardMaterial({
-    color,
-    roughness: 0.46,
-    transparent: true,
-    opacity,
-    depthWrite: false,
-  });
-  material.userData.baseOpacity = material.opacity;
-  const columns = 5;
-  const rows = Math.ceil(count / columns);
-  return Array.from({ length: count }, (_, index) => {
-    const mesh = new THREE.Mesh(geometry, material);
-    const row = Math.floor(index / columns);
-    const column = index % columns;
-    const x = (column - (columns - 1) / 2) * 0.033 + (seededNoise(index, salt) - 0.5) * 0.018;
-    const y = centerY + (row - (rows - 1) / 2) * 0.035 + (seededNoise(index, salt + 1.9) - 0.5) * 0.014;
-    const z = 0.086 + (seededNoise(index, salt + 2.8) - 0.5) * 0.022;
-    mesh.position.set(x, y, z);
-    mesh.rotation.set(
-      (seededNoise(index, salt + 3.4) - 0.5) * 0.7,
-      (seededNoise(index, salt + 4.2) - 0.5) * 1.1,
-      (seededNoise(index, salt + 5.6) - 0.5) * 0.9,
-    );
-    mesh.renderOrder = 80;
-    mesh.visible = false;
-    return mesh;
-  });
-}
-
-function drinkIngredientState(order: Order): Record<string, boolean> {
-  const drinkId = order.drink?.id ?? "";
-  const toppingIds = new Set(order.toppings.map((topping) => topping.id));
-  return {
-    pearl: drinkId.includes("pearl") || toppingIds.has("pearl"),
-    boba: drinkId.includes("boba") || drinkId === "brown-sugar-boba-milk" || toppingIds.has("boba"),
-    miniPearl: toppingIds.has("mini-pearl"),
-    coconutJelly: toppingIds.has("coconut-jelly"),
-    pudding: drinkId.includes("pudding") || toppingIds.has("pudding"),
-    grassJelly: drinkId.includes("grass-jelly") || toppingIds.has("grass-jelly"),
-    aiyu: toppingIds.has("aiyu"),
-    agar: toppingIds.has("agar"),
-    taroBall: toppingIds.has("taro-ball"),
-    milkFoam: toppingIds.has("milk-foam"),
-  };
-}
-
-function buildDrinkVisualKey(order: Order) {
-  return [order.drink?.id ?? "none", order.ice?.id ?? "none", order.toppings.map((topping) => topping.id).join(",")].join(":");
-}
-
-function updateLiquidLevel(group: THREE.Group, order: Order) {
-  const teaWall = group.userData.teaWall as THREE.Mesh | undefined;
-  const teaSurface = group.userData.teaSurface as THREE.Mesh | undefined;
-  if (!teaWall || !teaSurface) return;
-  const bottomY = -0.21;
-  const topY = liquidTopForIce(order);
-  const baseHeight = 0.34;
-  const nextHeight = Math.max(0.22, topY - bottomY);
-  teaWall.scale.y = nextHeight / baseHeight;
-  teaWall.position.y = (bottomY + topY) / 2;
-  teaSurface.position.y = topY + 0.003;
-}
-
-function liquidTopForIce(order: Order) {
-  switch (order.ice?.id) {
-    case "regular-ice":
-      return 0.108;
-    case "less-ice":
-      return 0.122;
-    case "light-ice":
-      return 0.132;
-    case "no-ice":
-    case "hot":
-      return 0.145;
-    default:
-      return 0.122;
-  }
-}
-
-function iceCubeCount(order: Order) {
-  switch (order.ice?.id) {
-    case "regular-ice":
-      return 11;
-    case "less-ice":
-      return 7;
-    case "light-ice":
-      return 4;
-    case "no-ice":
-    case "hot":
-      return 0;
-    default:
-      return 7;
-  }
-}
-
-function drinkColor(order: Order) {
-  const drinkId = order.drink?.id ?? "";
-  if (drinkId === "matcha-latte") return 0x9dad66;
-  if (drinkId.includes("green") || drinkId === "sijichun") return 0xa7b874;
-  if (drinkId.includes("black-tea")) return drinkId.includes("lemon") ? 0xb8652e : 0x9b5537;
-  if (drinkId.includes("wintermelon") || drinkId.includes("orange") || drinkId.includes("passion")) return 0xd78232;
-  if (drinkId.includes("yakult")) return 0xe2d9c7;
-  if (drinkId.includes("taro")) return 0xba86b8;
-  if (drinkId.includes("brown-sugar")) return 0xb67749;
-  return 0xc98a58;
-}
-
 function createConfettiBurst() {
-  const group = new THREE.Group();
-  group.visible = false;
-  group.position.set(0, 1.14, -0.72);
-
-  const geometry = new THREE.PlaneGeometry(0.024, 0.055);
-  const palette = [0xf1e7c8, 0xb8c98f, 0x9fb88f, 0x846f18, 0xbd7659, 0xffd88a];
-  const pieces: Array<{
-    mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
-    origin: THREE.Vector3;
-    velocity: THREE.Vector3;
-    spin: THREE.Vector3;
-    delay: number;
-  }> = [];
-
-  for (let index = 0; index < 84; index += 1) {
-    const material = new THREE.MeshBasicMaterial({
-      color: palette[index % palette.length],
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 1,
-      depthWrite: false,
-      depthTest: false,
-    });
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.renderOrder = 130;
-    group.add(mesh);
-
-    const angle = seededNoise(index, 3.1) * Math.PI * 2;
-    const radius = 0.16 + seededNoise(index, 5.2) * 0.42;
-    pieces.push({
-      mesh,
-      origin: new THREE.Vector3((seededNoise(index, 0.7) - 0.5) * 0.18, (seededNoise(index, 1.4) - 0.5) * 0.08, 0),
-      velocity: new THREE.Vector3(Math.cos(angle) * radius, 0.55 + seededNoise(index, 2.6) * 0.44, Math.sin(angle) * radius * 0.28),
-      spin: new THREE.Vector3(4 + seededNoise(index, 7.8) * 9, 3 + seededNoise(index, 8.9) * 7, 5 + seededNoise(index, 9.6) * 12),
-      delay: seededNoise(index, 4.3) * 0.3,
-    });
-  }
-
-  let startedAt = -Infinity;
-  let active = false;
-
+  const geometry = new THREE.PlaneGeometry(0.018, 0.038);
+  const material = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, depthWrite: false });
+  material.forceSinglePass = true;
+  const burst = new THREE.InstancedMesh(geometry, material, 72);
+  burst.name = "Confetti";
+  burst.visible = false;
+  burst.frustumCulled = false;
+  burst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  burst.position.set(0, 1.24, -1.05);
+  burst.renderOrder = 68;
+  const palette = [0xffebb6, 0xafd27c, 0x7ac4ac, 0xdba549, 0xf38765, 0xffd88a];
+  const transform = new THREE.Object3D();
+  const pieces = Array.from({ length: burst.count }, (_, index) => {
+    burst.setColorAt(index, new THREE.Color(palette[index % palette.length]));
+    return {
+      side: index % 2 ? 1 : -1,
+      speed: 0.18 + seededNoise(index, 5.2) * 0.54,
+      lift: 0.78 + seededNoise(index, 2.6) * 0.65,
+      spin: 4 + seededNoise(index, 7.8) * 9,
+      delay: seededNoise(index, 4.3) * 0.23,
+    };
+  });
+  let startedAt = 0;
   return {
-    group,
+    group: burst,
     start(now: number) {
-      active = true;
-      startedAt = now;
-      group.visible = true;
-      pieces.forEach((piece) => {
-        piece.mesh.visible = true;
-        piece.mesh.material.opacity = 1;
-      });
+      startedAt = now + 0.42;
+      burst.visible = true;
     },
-    update(now: number) {
-      if (!active) return;
-      const elapsed = now - startedAt;
-      if (elapsed > 3.8) {
-        active = false;
-        group.visible = false;
+    update(now: number, stop: boolean) {
+      if (!burst.visible) return;
+      const age = now - startedAt;
+      if (stop || age >= 1.75) {
+        burst.visible = false;
         return;
       }
-
-      pieces.forEach((piece, index) => {
-        const t = Math.max(0, elapsed - piece.delay);
-        piece.mesh.visible = t > 0;
-        if (t <= 0) return;
-
-        piece.mesh.position.copy(piece.origin).addScaledVector(piece.velocity, t);
-        piece.mesh.position.y -= 0.34 * t * t;
-        piece.mesh.rotation.set(piece.spin.x * t, piece.spin.y * t, piece.spin.z * t + index);
-        piece.mesh.material.opacity = THREE.MathUtils.clamp(1 - Math.max(0, t - 1.7) / 1.6, 0, 1);
+      pieces.forEach(({ delay, side, lift, speed, spin }, index) => {
+        const t = age - delay;
+        transform.position.set(side * (0.08 + speed * t), lift * t - 1.03 * t * t, 0.09 * Math.sin(index + t));
+        transform.rotation.set(spin * t, index + 4 * t, side * spin * t);
+        transform.scale.setScalar(t < 0 ? 0 : 1 - THREE.MathUtils.smoothstep(t, 0.78, 1.5));
+        transform.updateMatrix();
+        burst.setMatrixAt(index, transform.matrix);
       });
+      burst.instanceMatrix.needsUpdate = true;
     },
     dispose() {
+      burst.dispose();
       geometry.dispose();
-      pieces.forEach((piece) => piece.mesh.material.dispose());
+      material.dispose();
     },
   };
 }
@@ -2345,11 +2069,12 @@ function createReceiptDisplay(scenario: ScenarioDefinition) {
   texture.anisotropy = 4;
 
   const receiptGeometry = new THREE.PlaneGeometry(0.48, 0.65);
-  const shadowGeometry = new THREE.PlaneGeometry(0.53, 0.7);
-  const hitGeometry = new THREE.PlaneGeometry(0.56, 0.74);
+  const shadowGeometry = new THREE.PlaneGeometry(0.48, 0.65);
+  const hitGeometry = new THREE.PlaneGeometry(0.46, 0.64);
 
   const shadowMaterial = new THREE.MeshBasicMaterial({
     color: 0x120c08,
+    map: texture,
     transparent: true,
     opacity: 0.24,
     depthWrite: false,
@@ -2360,20 +2085,8 @@ function createReceiptDisplay(scenario: ScenarioDefinition) {
   shadow.position.set(0.018, -0.018, -0.012);
   shadow.renderOrder = 70;
 
-  const receiptMaterial = new THREE.MeshStandardMaterial({
-    map: texture,
-    emissiveMap: texture,
-    emissive: 0xffffff,
-    emissiveIntensity: 0.04,
-    roughness: 0.72,
-    metalness: 0.01,
-    transparent: true,
-    opacity: 0.96,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-    polygonOffset: true,
-    polygonOffsetFactor: -4,
-    polygonOffsetUnits: -4,
+  const receiptMaterial = new THREE.MeshBasicMaterial({
+    map: texture, transparent: true, depthWrite: false, side: THREE.DoubleSide,
   });
   const receiptMesh = new THREE.Mesh(receiptGeometry, receiptMaterial);
   receiptMesh.renderOrder = 80;
@@ -2392,34 +2105,55 @@ function createReceiptDisplay(scenario: ScenarioDefinition) {
   hitArea.userData.focusTarget = "receipt";
   hitArea.renderOrder = 82;
 
-  group.add(shadow, receiptMesh, hitArea);
+  // Only upload the small changing part of the receipt during the tally.
+  const scoreCanvas = document.createElement("canvas");
+  scoreCanvas.width = 640;
+  scoreCanvas.height = 240;
+  const scoreCtx = scoreCanvas.getContext("2d")!;
+  const scoreTexture = new THREE.CanvasTexture(scoreCanvas);
+  scoreTexture.colorSpace = THREE.SRGBColorSpace;
+  scoreTexture.generateMipmaps = false;
+  scoreTexture.minFilter = THREE.LinearFilter;
+  const scorePanel = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.4, 0.15),
+    new THREE.MeshBasicMaterial({ map: scoreTexture, transparent: true, depthWrite: false }),
+  );
+  scorePanel.position.set(0, 0.122, 0.001);
+  scorePanel.renderOrder = 81;
+  group.add(shadow, receiptMesh, scorePanel, hitArea);
 
+  let lastFrame = -1;
+  let current: Receipt;
+  let labels = scenario.scene.receipt;
   const update = (receipt: Receipt, activeScenario = scenario) => {
+    current = receipt;
+    labels = activeScenario.scene.receipt;
+    lastFrame = -1;
     drawReceiptTexture(ctx, receipt, activeScenario);
     texture.needsUpdate = true;
   };
-
-  update({
-    id: "placeholder",
-    mode: "arcade",
-    recognized: { quantity: 1, toppings: [] },
-    score: 0,
-    scoreParts: { correctness: 0, politeness: 0, smoothness: 0, clarity: 0 },
-    success: true,
-    lines: [],
-    createdAt: new Date().toISOString(),
-  });
 
   return {
     group,
     hitArea,
     update,
+    animateScore(progress: number) {
+      const frame = Math.floor(progress * 30);
+      if (frame === lastFrame) return;
+      lastFrame = frame;
+      drawScore(scoreCtx, current, labels, progress);
+      scoreTexture.needsUpdate = true;
+    },
     setOpacity(opacity: number) {
+      scorePanel.material.opacity = opacity;
       receiptMaterial.opacity = opacity;
       shadowMaterial.opacity = 0.24 * opacity;
     },
     dispose() {
       texture.dispose();
+      scoreTexture.dispose();
+      scorePanel.geometry.dispose();
+      scorePanel.material.dispose();
       receiptGeometry.dispose();
       shadowGeometry.dispose();
       hitGeometry.dispose();
@@ -2447,8 +2181,8 @@ function drawReceiptTexture(ctx: CanvasRenderingContext2D, receipt: Receipt, sce
   ctx.beginPath();
   ctx.moveTo(62, 188);
   ctx.lineTo(width - 62, 188);
-  ctx.moveTo(62, height - 172);
-  ctx.lineTo(width - 62, height - 172);
+  ctx.moveTo(62, 462);
+  ctx.lineTo(width - 62, 462);
   ctx.stroke();
   ctx.setLineDash([]);
 
@@ -2465,53 +2199,63 @@ function drawReceiptTexture(ctx: CanvasRenderingContext2D, receipt: Receipt, sce
   ctx.fillText(receipt.mode === "arcade" ? scenario.scene.receipt.arcadeSubtitle : scenario.scene.receipt.openSubtitle, width / 2, 134);
 
   ctx.fillStyle = "#302d18";
-  ctx.font = "950 152px system-ui, sans-serif";
-  ctx.fillText(String(receipt.score), width / 2, 218);
+  ctx.textAlign = "left";
+  ctx.font = "800 32px system-ui, sans-serif";
+  const lines = receipt.lines.flatMap((line) => {
+    if (ctx.measureText(line).width <= width - 148) return [line];
+    // Keep short order options together when the last word would straddle a line.
+    let split = line.lastIndexOf("，");
+    while (split > 0 && ctx.measureText(line.slice(0, split + 1)).width > width - 148) {
+      split = line.lastIndexOf("，", split - 1);
+    }
+    if (split > 0 && ctx.measureText(line.slice(split + 1)).width <= width - 148) {
+      return [line.slice(0, split + 1), line.slice(split + 1)];
+    }
+    return wrapCanvasText(ctx, line, width - 148, 2);
+  });
+  const lineHeight = Math.min(58, 450 / Math.max(1, lines.length));
+  lines.forEach((line, index) => {
+    ctx.fillText(line, 74, 496 + index * lineHeight);
+  });
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#846f18";
+  ctx.font = "750 24px system-ui, sans-serif";
+  ctx.fillText(new Date(receipt.createdAt).toLocaleTimeString(scenario.locale, { hour: "2-digit", minute: "2-digit" }), width - 74, 954);
+}
+
+function drawScore(ctx: CanvasRenderingContext2D, receipt: Receipt, labels: ScenarioDefinition["scene"]["receipt"], progress: number) {
+  ctx.clearRect(0, 0, 640, 240);
+  ctx.textBaseline = "middle";
+  let total = 0;
+  labels.scoreParts.forEach((part, index) => {
+    const y = 36 + index * 56;
+    const delay = index * 0.11;
+    const fill = THREE.MathUtils.smoothstep(progress, delay, 0.67 + delay);
+    const points = Math.round(receipt.scoreParts[part.key] * fill);
+    total += points;
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#453721";
+    ctx.font = "800 28px system-ui, sans-serif";
+    ctx.fillText(part.label, 262, y);
+    ctx.textAlign = "right";
+    ctx.fillText(String(points), 624, y);
+    ctx.fillStyle = "#e4d9b8";
+    roundRect(ctx, 340, y - 9, 220, 18, 9);
+    ctx.fill();
+    if (points > 0) {
+      const width = 220 * points / part.max;
+      ctx.fillStyle = "#547755";
+      roundRect(ctx, 340, y - 9, width, 18, Math.min(9, width / 2));
+      ctx.fill();
+    }
+  });
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#345438";
+  ctx.font = "900 128px system-ui, sans-serif";
+  ctx.fillText(String(progress === 1 ? receipt.score : total), 119, 100, 220);
   ctx.fillStyle = "#846f18";
   ctx.font = "900 34px system-ui, sans-serif";
-  ctx.fillText(scenario.scene.receipt.scoreUnit, width / 2 + 118, 308);
-
-  const createdAt = new Date(receipt.createdAt).toLocaleTimeString(scenario.locale, { hour: "2-digit", minute: "2-digit" });
-  ctx.fillStyle = "rgba(48, 45, 24, 0.72)";
-  ctx.font = "750 24px system-ui, sans-serif";
-  ctx.fillText(createdAt, width / 2, 386);
-
-  ctx.textAlign = "left";
-  ctx.fillStyle = "#302d18";
-  ctx.font = "800 31px system-ui, sans-serif";
-  let y = 456;
-  const detailBottom = height - 286;
-  receipt.lines.forEach((line) => {
-    if (y > detailBottom - 40) return;
-    const lines = wrapCanvasText(ctx, line, width - 148, 2);
-    lines.forEach((wrapped) => {
-      if (y > detailBottom - 40) return;
-      ctx.fillText(wrapped, 74, y);
-      y += 42;
-    });
-    y += 8;
-  });
-
-  const parts = scenario.scene.receipt.scoreParts;
-  y = height - 154;
-  parts.forEach((part, index) => {
-    const value = receipt.scoreParts[part.key];
-    const rowY = y + index * 28;
-    ctx.fillStyle = "rgba(48, 45, 24, 0.72)";
-    ctx.font = "780 20px system-ui, sans-serif";
-    ctx.fillText(part.label, 74, rowY);
-    ctx.fillStyle = "rgba(132, 111, 24, 0.18)";
-    roundRect(ctx, 152, rowY + 3, 430, 12, 6);
-    ctx.fill();
-    ctx.fillStyle = index % 2 === 0 ? "#9fb88f" : "#bd7659";
-    roundRect(ctx, 152, rowY + 3, 430 * Math.max(0, Math.min(1, value / part.max)), 12, 6);
-    ctx.fill();
-    ctx.fillStyle = "#302d18";
-    ctx.font = "800 20px system-ui, sans-serif";
-    ctx.textAlign = "right";
-    ctx.fillText(String(value), width - 74, rowY - 2);
-    ctx.textAlign = "left";
-  });
+  ctx.fillText(labels.scoreUnit, 119, 190);
 }
 
 function drawReceiptPerforation(ctx: CanvasRenderingContext2D, y: number) {
@@ -2687,22 +2431,6 @@ function wrapCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: n
     return clipped;
   }
   return lines;
-}
-
-function setObjectOpacity(root: THREE.Object3D, opacity: number) {
-  root.traverse((object) => {
-    const mesh = object as THREE.Mesh;
-    if (!mesh.isMesh) return;
-    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    materials.forEach((material) => {
-      if (!material) return;
-      const baseOpacity = typeof material.userData.baseOpacity === "number" ? material.userData.baseOpacity : material.opacity;
-      material.userData.baseOpacity = baseOpacity;
-      const nextOpacity = baseOpacity * opacity;
-      material.transparent = material.userData.alwaysTransparent === true || nextOpacity < 0.999;
-      material.opacity = nextOpacity;
-    });
-  });
 }
 
 function applyCashierRootPose(root: THREE.Object3D, tuning: CashierPoseTuning, bob = 0) {
